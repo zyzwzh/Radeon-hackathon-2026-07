@@ -15,6 +15,15 @@ cv2 = pytest.importorskip("cv2")
 from utils.image_utils import warp_by_flow
 
 
+def _torch_available() -> bool:
+    """检查 torch 是否可用 (用于 skipif 标记)."""
+    try:
+        import torch  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 def _make_propagator_with_mock_flow():
     """构造一个 Propagator, compute_flow 被 mock 为常量位移."""
     from core.edit_propagator import EditPropagator
@@ -54,7 +63,22 @@ def _make_frames(tmp_path: Path, n: int = 7):
     return d, paths
 
 
-def test_propagate_creates_outputs_for_all_targets(tmp_path: Path):
+def test_propagate_creates_outputs_for_all_targets(tmp_path: Path, monkeypatch):
+    """传播应覆盖关键帧前后各 N 帧, 并写入传播目录."""
+    # 把 CONFIG 输出目录重定向到 tmp_path, 避免污染真实 outputs/
+    import config as cfg_mod
+    monkeypatch.setattr(cfg_mod, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(cfg_mod, "FRAMES_DIR", tmp_path / "frames")
+    monkeypatch.setattr(cfg_mod, "EDITED_DIR", tmp_path / "edited")
+    monkeypatch.setattr(cfg_mod, "MASKS_DIR", tmp_path / "masks")
+    monkeypatch.setattr(cfg_mod, "PROPAGATED_DIR", tmp_path / "propagated")
+    # core.frame_utils 在导入时已绑定, 需同步替换
+    import core.frame_utils as fu
+    monkeypatch.setattr(fu, "FRAMES_DIR", tmp_path / "frames")
+    monkeypatch.setattr(fu, "EDITED_DIR", tmp_path / "edited")
+    monkeypatch.setattr(fu, "MASKS_DIR", tmp_path / "masks")
+    monkeypatch.setattr(fu, "PROPAGATED_DIR", tmp_path / "propagated")
+
     prop = _make_propagator_with_mock_flow()
     frames_dir, frames = _make_frames(tmp_path, n=9)
 
@@ -67,27 +91,14 @@ def test_propagate_creates_outputs_for_all_targets(tmp_path: Path):
     mask = np.zeros((80, 80), dtype=np.uint8)
     mask[30:50, 30:50] = 255
 
-    # 把会话目录固定到 tmp_path
-    with patch("core.edit_propagator.ensure_session_dirs") as ed, \
-         patch("core.edit_propagator.list_frames",
-               return_value=sorted(frames_dir.glob("frame_*.png"))), \
-         patch("core.edit_propagator.read_frame", side_effect=_read_patch), \
-         patch("core.edit_propagator.write_frame", side_effect=_write_patch), \
-         patch("core.edit_propagator.PROPAGATED_DIR", tmp_path / "prop"):
-        ed.return_value = {"propagated": tmp_path / "prop"}
-        (tmp_path / "prop").mkdir(exist_ok=True)
-
-        # read_frame 需要能读真实文件 (用于 orig 与 edited)
-        from utils.video_utils import read_frame as real_read
-        with patch("core.edit_propagator.read_frame", side_effect=real_read):
-            result = prop.propagate(
-                edited_frame_path=str(edited),
-                original_frames_dir=str(frames_dir),
-                frame_index=5,
-                mask=mask,
-                propagation_range=3,
-                session_id="test",
-            )
+    result = prop.propagate(
+        edited_frame_path=str(edited),
+        original_frames_dir=str(frames_dir),
+        frame_index=5,
+        mask=mask,
+        propagation_range=3,
+        session_id="test",
+    )
 
     # 应覆盖前后各 3 帧 + 关键帧 = 7 帧
     assert len(result["propagated_indices"]) == 7
@@ -96,9 +107,25 @@ def test_propagate_creates_outputs_for_all_targets(tmp_path: Path):
     # 边界外的帧不应被传播
     assert 1 not in result["propagated_indices"]
     assert 9 not in result["propagated_indices"]
+    # 传播目录应有 7 个帧文件
+    from core.frame_utils import list_frames
+    assert len(list_frames(result["propagated_frames_dir"])) == 7
 
 
-def test_propagate_respects_range_bounds(tmp_path: Path):
+def test_propagate_respects_range_bounds(tmp_path: Path, monkeypatch):
+    """关键帧在左边界时, 只能向后传播."""
+    import config as cfg_mod
+    monkeypatch.setattr(cfg_mod, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(cfg_mod, "FRAMES_DIR", tmp_path / "frames")
+    monkeypatch.setattr(cfg_mod, "EDITED_DIR", tmp_path / "edited")
+    monkeypatch.setattr(cfg_mod, "MASKS_DIR", tmp_path / "masks")
+    monkeypatch.setattr(cfg_mod, "PROPAGATED_DIR", tmp_path / "propagated")
+    import core.frame_utils as fu
+    monkeypatch.setattr(fu, "FRAMES_DIR", tmp_path / "frames")
+    monkeypatch.setattr(fu, "EDITED_DIR", tmp_path / "edited")
+    monkeypatch.setattr(fu, "MASKS_DIR", tmp_path / "masks")
+    monkeypatch.setattr(fu, "PROPAGATED_DIR", tmp_path / "propagated")
+
     prop = _make_propagator_with_mock_flow()
     frames_dir, _ = _make_frames(tmp_path, n=5)
 
@@ -107,7 +134,6 @@ def test_propagate_respects_range_bounds(tmp_path: Path):
     mask = np.zeros((80, 80), dtype=np.uint8)
     mask[20:60, 20:60] = 255
 
-    from utils.video_utils import read_frame as real_read
     result = prop.propagate(
         edited_frame_path=str(edited),
         original_frames_dir=str(frames_dir),
@@ -135,30 +161,15 @@ def test_warp_by_flow_preserves_masked_region():
     reason="torch 不可用, 跳过 RAFT 端到端测试",
 )
 def test_propagator_real_raft_flow(tmp_path: Path):
-    """torch 可用时, 验证 RAFT 真实加载与光流计算 (CPU 慢, 小图)."""
+    """torch 可用时, 验证 RAFT 真实加载与光流计算 (CPU 慢, 小图).
+
+    RAFT 要求图像 ≥ 128x128 (经 8x 下采样后特征图需 ≥ 16).
+    """
     import torch
     from core.edit_propagator import EditPropagator
     prop = EditPropagator(device="cpu")
-    a = np.random.randint(0, 255, (64, 64, 3), dtype=np.uint8)
-    b = np.random.randint(0, 255, (64, 64, 3), dtype=np.uint8)
+    a = np.random.randint(0, 255, (128, 128, 3), dtype=np.uint8)
+    b = np.random.randint(0, 255, (128, 128, 3), dtype=np.uint8)
     flow = prop.compute_flow(a, b)
-    assert flow.shape == (64, 64, 2)
+    assert flow.shape == (128, 128, 2)
     assert flow.dtype == np.float32
-
-
-def _torch_available() -> bool:
-    try:
-        import torch  # noqa
-        return True
-    except Exception:
-        return False
-
-
-def _read_patch(p):
-    from utils.video_utils import read_frame
-    return read_frame(p)
-
-
-def _write_patch(p, img):
-    from utils.video_utils import write_frame
-    return write_frame(p, img)

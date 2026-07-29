@@ -66,8 +66,15 @@ def test_edit_frame_writes_params(tmp_path: Path):
     mask = np.zeros((100, 100), dtype=np.uint8)
     mask[30:70, 30:70] = 255
 
+    def fake_copy2(src, dst, *a, **kw):
+        # 真实写入一个虚拟图像到 dst, 模拟 copy2
+        import cv2 as _cv2
+        _cv2.imwrite(str(dst), np.full((100, 100, 3), 200, dtype=np.uint8))
+        return dst
+
     with patch("core.frame_editor.read_frame") as rf, \
-         patch("core.frame_editor.write_frame") as wf:
+         patch("core.frame_editor.write_frame") as wf, \
+         patch("shutil.copy2", side_effect=fake_copy2):
         rf.return_value = np.full((100, 100, 3), 200, dtype=np.uint8)
         wf.return_value = tmp_path / "edited.png"
         result = editor.edit_frame(
@@ -95,8 +102,14 @@ def test_edit_frame_depth_switches_preprocessor(tmp_path: Path):
     mask = np.zeros((100, 100), dtype=np.uint8)
     mask[30:70, 30:70] = 255
 
+    def fake_copy2(src, dst, *a, **kw):
+        import cv2 as _cv2
+        _cv2.imwrite(str(dst), np.full((100, 100, 3), 200, dtype=np.uint8))
+        return dst
+
     with patch("core.frame_editor.read_frame") as rf, \
-         patch("core.frame_editor.write_frame") as wf:
+         patch("core.frame_editor.write_frame") as wf, \
+         patch("shutil.copy2", side_effect=fake_copy2):
         rf.return_value = np.full((100, 100, 3), 200, dtype=np.uint8)
         wf.return_value = tmp_path / "edited.png"
         editor.edit_frame(
@@ -118,8 +131,14 @@ def test_edit_frame_no_controlnet_uses_inpaint_workflow(tmp_path: Path):
     mask = np.zeros((100, 100), dtype=np.uint8)
     mask[30:70, 30:70] = 255
 
+    def fake_copy2(src, dst, *a, **kw):
+        import cv2 as _cv2
+        _cv2.imwrite(str(dst), np.full((100, 100, 3), 200, dtype=np.uint8))
+        return dst
+
     with patch("core.frame_editor.read_frame") as rf, \
-         patch("core.frame_editor.write_frame") as wf:
+         patch("core.frame_editor.write_frame") as wf, \
+         patch("shutil.copy2", side_effect=fake_copy2):
         rf.return_value = np.full((100, 100, 3), 200, dtype=np.uint8)
         wf.return_value = tmp_path / "edited.png"
         editor.edit_frame(
@@ -136,10 +155,16 @@ def test_edit_frame_empty_prompt_raises(tmp_path: Path):
     frame = _fake_frame(tmp_path)
     mask = np.zeros((100, 100), dtype=np.uint8)
     mask[30:70, 30:70] = 255
-    result = editor.edit_frame(
-        frame_path=frame, mask=mask,
-        edit_prompt="", use_controlnet=True, session_id="test",
-    )
-    # 空 prompt 时返回错误信息 (不抛异常, 与 handler 行为一致)
-    # edit_frame 本身不校验 prompt, 这里只验证不崩溃
-    assert "edited_frame_path" in result or result is not None
+
+    def fake_copy2(src, dst, *a, **kw):
+        import cv2 as _cv2
+        _cv2.imwrite(str(dst), np.full((100, 100, 3), 200, dtype=np.uint8))
+        return dst
+
+    with patch("shutil.copy2", side_effect=fake_copy2):
+        result = editor.edit_frame(
+            frame_path=frame, mask=mask,
+            edit_prompt="", use_controlnet=True, session_id="test",
+        )
+    # edit_frame 本身不校验 prompt, 只验证不崩溃且返回结构完整
+    assert "edited_frame_path" in result

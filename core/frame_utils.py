@@ -13,6 +13,13 @@ def frame_name(index: int) -> str:
     return FRAME_NAME_TEMPLATE.format(index)
 
 
+def _parse_frame_index(name: str) -> int | None:
+    """从帧文件名解析索引, 如 ``frame_00023.png`` -> 23. 失败返回 None."""
+    import re
+    m = re.search(r"frame_(\d+)\.png", name)
+    return int(m.group(1)) if m else None
+
+
 def frame_path(index: int, frames_dir: str | Path) -> Path:
     """帧索引 -> 帧文件路径."""
     return Path(frames_dir) / frame_name(index)
@@ -123,15 +130,22 @@ def build_final_sequence(
         合帧所需的有序帧路径列表 (与原始帧一一对应)。
     """
     original = list_frames(original_dir)
-    propagated = list_frames(propagated_dir) if propagated_dir else []
+    # 传播目录只含被传播的关键帧 + 目标帧, 按帧名建立索引而非位置
+    prop_map: dict[str, Path] = {}
+    if propagated_dir:
+        for p in list_frames(propagated_dir):
+            prop_map[p.name] = p
     result: list[Path] = []
-    for i, orig in enumerate(original, start=1):
-        if i <= len(propagated):
-            result.append(propagated[i - 1])
-        elif i in edited_indices:
-            result.append(Path(edited_indices[i]))
+    for orig in original:
+        if orig.name in prop_map:
+            result.append(prop_map[orig.name])
         else:
-            result.append(orig)
+            # 通过帧名解析索引, 查 edited
+            idx = _parse_frame_index(orig.name)
+            if idx is not None and idx in edited_indices:
+                result.append(Path(edited_indices[idx]))
+            else:
+                result.append(orig)
     return result
 
 

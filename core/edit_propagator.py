@@ -168,17 +168,18 @@ class EditPropagator:
             else:
                 orig_resized = orig_img
 
-            # 前向光流: edited -> orig (把编辑像素搬到 orig 坐标系)
+            # 前向光流: edited -> orig (用于一致性检查)
             flow_fwd = self.compute_flow(edited_img, orig_resized)
-            # 后向光流: orig -> edited (用于一致性检查)
+            # 后向光流: orig -> edited (用于后向 warp: orig 位置 X 处采样 edited)
             flow_bwd = self.compute_flow(orig_resized, edited_img)
 
             # 一致性检查
             reliable = forward_backward_consistency(flow_fwd, flow_bwd,
                                                     threshold=1.0)
 
-            # warp 编辑帧到 orig 坐标系
-            warped_edited = warp_by_flow(edited_img, flow_fwd)
+            # warp 编辑帧到 orig 坐标系:
+            # flow_bwd 描述 orig 像素 -> edited 位置, 故 orig(X) = edited(X - flow_bwd(X))
+            warped_edited = warp_by_flow(edited_img, flow_bwd)
 
             # 组合 mask: 编辑 mask ∩ 可靠区域
             combined_mask = _and_masks(mask_bin, reliable)

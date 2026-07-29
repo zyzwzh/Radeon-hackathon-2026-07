@@ -93,15 +93,16 @@ def gaussian_feather_blend(
 # 光流 warp
 # ---------------------------------------------------------------------- #
 def warp_by_flow(image: np.ndarray, flow: np.ndarray) -> np.ndarray:
-    """按光流 warp 图像.
+    """按光流 warp 图像 (后向采样).
 
     flow 为 (H, W, 2) 的 (dx, dy) 偏移场, 表示 ``image`` 中每个像素
-    在目标坐标系中的位移。
+    在目标坐标系中的位移 (即像素 p 移动到 p + flow(p))。
+    为了在目标坐标系重建图像, 目标位置 X 处采样源位置 ``X - flow(X)``。
     """
     h, w = image.shape[:2]
     grid_x, grid_y = np.meshgrid(np.arange(w), np.arange(h))
-    map_x = (grid_x + flow[..., 0]).astype(np.float32)
-    map_y = (grid_y + flow[..., 1]).astype(np.float32)
+    map_x = (grid_x - flow[..., 0]).astype(np.float32)
+    map_y = (grid_y - flow[..., 1]).astype(np.float32)
     return cv2.remap(
         image, map_x, map_y,
         interpolation=cv2.INTER_LINEAR,

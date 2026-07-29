@@ -54,8 +54,8 @@ def test_generate_sets_workflow_params():
     # 验证分辨率与帧数
     assert wf["12"]["inputs"]["width"] == 832
     assert wf["12"]["inputs"]["height"] == 480
-    # 4s * 16fps = 64 -> 对齐到 4k+1 -> 65
-    assert wf["12"]["inputs"]["num_frames"] == 65
+    # 4s * 16fps = 64 -> 对齐到 4k+1 -> ((64-1)//4)*4+1 = 61
+    assert wf["12"]["inputs"]["num_frames"] == 61
     # 验证种子
     assert wf["12"]["inputs"]["seed"] == 42
     # 验证返回结构
