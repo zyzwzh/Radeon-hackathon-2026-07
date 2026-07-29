@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# FrameForge runtime artifacts
+outputs/
+!outputs/.gitkeep
+models/
+!models/.gitkeep
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+
+# Generated frames / masks (keep dirs, ignore contents)
+outputs/frames/
+outputs/edited/
+outputs/masks/
+outputs/propagated/
+outputs/video_*.mp4
+
+# ComfyUI artifacts
+ComfyUI/
+ComfyUI_output/
+
+# Model checkpoints (too large for git)
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.gguf
+
+# Logs
+*.log
+logs/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+Thumbs.db
