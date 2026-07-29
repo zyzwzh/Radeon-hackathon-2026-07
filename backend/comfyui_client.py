@@ -18,10 +18,13 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
-import requests
-import websocket  # websocket-client
-
 from config import WORKFLOWS_DIR
+
+
+def _require_requests():
+    """惰性导入 requests (避免纯工作流操作也强依赖网络库)."""
+    import requests
+    return requests
 
 
 class ComfyUIError(RuntimeError):
@@ -46,7 +49,14 @@ class ComfyUIClient:
         self.output_dir = output_dir or Path("outputs")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._client_id = str(uuid.uuid4())
-        self._session = requests.Session()
+        self._session = None  # 惰性创建, 避免强依赖 requests
+
+    @property
+    def session(self):
+        """惰性 requests.Session (首次访问时创建)."""
+        if self._session is None:
+            self._session = _require_requests().Session()
+        return self._session
 
     # ------------------------------------------------------------------ #
     # 健康检查
@@ -54,9 +64,9 @@ class ComfyUIClient:
     def health(self) -> bool:
         """检查 ComfyUI 是否可达."""
         try:
-            r = self._session.get(f"{self.base_url}/system_stats", timeout=5)
+            r = self.session.get(f"{self.base_url}/system_stats", timeout=5)
             return r.status_code == 200
-        except requests.RequestException:
+        except Exception:
             return False
 
     # ------------------------------------------------------------------ #
@@ -105,7 +115,7 @@ class ComfyUIClient:
             files = {"image": (image_path.name, f, "image/png")}
             data = {"overwrite": "true" if overwrite else "false",
                     "type": "input"}
-            r = self._session.post(
+            r = self.session.post(
                 f"{self.base_url}/upload/image",
                 files=files, data=data, timeout=60,
             )
@@ -125,7 +135,7 @@ class ComfyUIClient:
     def queue_prompt(self, workflow: dict) -> str:
         """提交工作流到队列, 返回 ``prompt_id``."""
         payload = {"prompt": workflow, "client_id": self._client_id}
-        r = self._session.post(
+        r = self.session.post(
             f"{self.base_url}/prompt", json=payload, timeout=30,
         )
         if r.status_code != 200:
@@ -137,7 +147,7 @@ class ComfyUIClient:
 
     def get_history(self, prompt_id: str) -> dict:
         """获取某 prompt 的历史记录 (含输出)."""
-        r = self._session.get(
+        r = self.session.get(
             f"{self.base_url}/history/{prompt_id}", timeout=15,
         )
         if r.status_code != 200:
@@ -147,7 +157,7 @@ class ComfyUIClient:
 
     def get_status(self) -> dict:
         """获取队列状态."""
-        r = self._session.get(f"{self.base_url}/queue", timeout=10)
+        r = self.session.get(f"{self.base_url}/queue", timeout=10)
         return r.json() if r.status_code == 200 else {}
 
     def cancel(self, prompt_id: str | None = None,
@@ -156,7 +166,7 @@ class ComfyUIClient:
         data = {"delete_next": str(delete_next).lower()}
         if prompt_id:
             data["cancel"] = [prompt_id]
-        r = self._session.post(f"{self.base_url}/queue", json=data, timeout=10)
+        r = self.session.post(f"{self.base_url}/queue", json=data, timeout=10)
         return r.status_code == 200
 
     # ------------------------------------------------------------------ #
@@ -178,7 +188,7 @@ class ComfyUIClient:
         params = {"filename": filename, "type": output_type}
         if subfolder:
             params["subfolder"] = subfolder
-        r = self._session.get(
+        r = self.session.get(
             f"{self.base_url}/view", params=params, timeout=120,
         )
         if r.status_code != 200:
@@ -229,6 +239,7 @@ class ComfyUIClient:
             return self._wait_via_polling(prompt_id, deadline)
 
     def _wait_via_websocket(self, prompt_id: str, deadline: float) -> dict:
+        import websocket  # 惰性导入
         ws = websocket.create_connection(
             f"{self.ws_url}/ws?clientId={self._client_id}",
             timeout=max(5, int(deadline - time.time())),
@@ -283,6 +294,7 @@ class ComfyUIClient:
         """
         deadline = time.time() + timeout
         try:
+            import websocket  # 惰性导入
             ws = websocket.create_connection(
                 f"{self.ws_url}/ws?clientId={self._client_id}",
                 timeout=max(5, int(deadline - time.time())),
