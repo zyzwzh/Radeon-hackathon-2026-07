@@ -39,9 +39,7 @@ def main():
             share=False,
             show_error=True,
         )
-    except ValueError:
-        # localhost 不可达时回退到 share 模式
-        print("[警告] localhost 不可达, 启用 share 模式")
+    except Exception:
         demo.queue(default_concurrency_limit=1).launch(
             server_name=server_name,
             server_port=server_port,
