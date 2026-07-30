@@ -19,20 +19,13 @@ from utils.video_utils import (
 )
 
 
-# wan21_i2v.json 中可修改的节点 ID
+# wan21_i2v.json 节点 ID (v2: UNETLoader + CLIPLoader + WanImageToVideo + KSampler)
 NODE_PROMPT_POS = "6"
 NODE_PROMPT_NEG = "7"
-NODE_SEED = "12"          # WanImageToVideo 节点含 seed 输入
-NODE_LOAD_IMAGE = "11"
-NODE_WIDTH = "12"         # WanImageToVideo 节点 width
-NODE_HEIGHT = "12"
-NODE_NUM_FRAMES = "12"    # WanImageToVideo 节点 num_frames
-NODE_STEPS = "12"         # WanImageToVideo 节点 steps
-NODE_CFG = "12"           # WanImageToVideo 节点 cfg
-NODE_VIDEO_OUT = "21"     # VHS_VideoCombine
-
-# Wan2.1 i2v 节点的各输入键 (位于同一节点 "12")
-_WAN_NODE = "12"
+NODE_LOAD_IMAGE = "15"
+NODE_VIDEO_OUT = "20"
+NODE_KSAMPLER = "17"
+NODE_WAN_I2V = "16"
 
 
 class VideoGenerator:
@@ -96,17 +89,17 @@ class VideoGenerator:
         num_frames = max(9, int(duration * fps))
         # Wan2.1 要求 num_frames = 4k+1
         num_frames = ((num_frames - 1) // 4) * 4 + 1
-        self.client.set_node_param(workflow, _WAN_NODE, "width", width)
-        self.client.set_node_param(workflow, _WAN_NODE, "height", height)
-        self.client.set_node_param(workflow, _WAN_NODE, "num_frames", num_frames)
+        self.client.set_node_param(workflow, NODE_WAN_I2V, "width", width)
+        self.client.set_node_param(workflow, NODE_WAN_I2V, "height", height)
+        self.client.set_node_param(workflow, NODE_WAN_I2V, "length", num_frames)
 
         # 步数与 CFG
         self.client.set_node_param(
-            workflow, _WAN_NODE, "steps",
+            workflow, NODE_KSAMPLER, "steps",
             steps if steps is not None else gen_cfg.num_inference_steps,
         )
         self.client.set_node_param(
-            workflow, _WAN_NODE, "cfg",
+            workflow, NODE_KSAMPLER, "cfg",
             cfg if cfg is not None else gen_cfg.guidance_scale,
         )
 
@@ -121,7 +114,7 @@ class VideoGenerator:
 
         # 种子
         actual_seed = seed if seed is not None and seed >= 0 else int(time.time()) % (2**31)
-        self.client.set_node_param(workflow, _WAN_NODE, "seed", actual_seed)
+        self.client.set_node_param(workflow, NODE_KSAMPLER, "seed", actual_seed)
 
         # 提交
         _cb({"type": "status", "message": f"提交生成任务 (seed={actual_seed})..."})
