@@ -32,12 +32,22 @@ def main():
     print(f"  输出目录:      {config.OUTPUT_DIR}")
     print(f"  Web UI:        http://{server_name}:{server_port}")
     print("=" * 60)
-    demo.queue(default_concurrency_limit=1).launch(
-        server_name=server_name,
-        server_port=server_port,
-        share=False,
-        show_error=True,
-    )
+    try:
+        demo.queue(default_concurrency_limit=1).launch(
+            server_name=server_name,
+            server_port=server_port,
+            share=False,
+            show_error=True,
+        )
+    except ValueError:
+        # localhost 不可达时回退到 share 模式
+        print("[警告] localhost 不可达, 启用 share 模式")
+        demo.queue(default_concurrency_limit=1).launch(
+            server_name=server_name,
+            server_port=server_port,
+            share=True,
+            show_error=True,
+        )
 
 
 def _env(key: str, default: str) -> str:
