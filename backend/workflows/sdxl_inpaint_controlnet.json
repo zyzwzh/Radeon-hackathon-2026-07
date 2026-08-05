@@ -1,15 +1,8 @@
 {
-  "_comment": "SDXL Inpainting + ControlNet (Canny/Depth) 工作流. 可修改节点: '4'(checkpoint), '6'(正向prompt), '7'(负向prompt), '8'(ControlNet模型), '9'(输入图像), '10'(mask图像), '11'(seed), '12'(steps), '13'(cfg), '14'(denoise), '16'(controlnet_strength), '17'(controlnet_end), '18'(预处理强度low_threshold), '19'(high_threshold). 输出节点: '15'(SaveImage). controlnet_type 通过切换预处理节点 '20'(Canny) / '21'(Depth) 实现, 由 frame_editor 在运行时连线.",
   "4": {
     "class_type": "CheckpointLoaderSimple",
     "inputs": {
-      "ckpt_name": "sdxl_inpaint.safetensors"
-    }
-  },
-  "5": {
-    "class_type": "VAELoader",
-    "inputs": {
-      "vae_name": "sdxl_vae.safetensors"
+      "ckpt_name": "sd_xl_base_1.0.safetensors"
     }
   },
   "6": {
@@ -69,8 +62,7 @@
       "image": ["9", 0],
       "a": 6.28318530718,
       "bg_threshold": 0.1
-    },
-    "_comment": "depth 模式时, 将节点 '16' 的 image 输入改为 ['21', 0]"
+    }
   },
   "11": {
     "class_type": "KSampler",
@@ -91,8 +83,8 @@
     "class_type": "VAEEncodeForInpaint",
     "inputs": {
       "pixels": ["9", 0],
-      "vae": ["5", 0],
-      "mask": ["10", 0],
+      "vae": ["4", 2],
+      "mask": ["10", 1],
       "grow_mask_by": 6
     }
   },
@@ -100,7 +92,7 @@
     "class_type": "VAEDecode",
     "inputs": {
       "samples": ["11", 0],
-      "vae": ["5", 0]
+      "vae": ["4", 2]
     }
   },
   "15": {

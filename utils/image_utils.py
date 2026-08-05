@@ -156,6 +156,191 @@ def extract_depth(image: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------- #
+# 轮廓区域提取与标注 (替代手动画笔)
+# ----------------------------------------------------------------------
+
+# 16 色调色板 (足够区分大部分区域)
+_REGION_COLORS = np.array([
+    [231, 76, 60],    # 红
+    [46, 204, 113],   # 绿
+    [52, 152, 219],   # 蓝
+    [241, 196, 15],   # 黄
+    [155, 89, 182],   # 紫
+    [230, 126, 34],   # 橙
+    [26, 188, 156],   # 青
+    [236, 240, 241],  # 白
+    [149, 165, 166],  # 灰
+    [255, 99, 132],   # 粉
+    [54, 162, 235],   # 天蓝
+    [75, 192, 192],   # 薄荷
+    [153, 102, 255],  # 淡紫
+    [255, 159, 64],   # 琥珀
+    [201, 203, 207],  # 银灰
+    [0, 0, 0],        # 黑 (兜底)
+], dtype=np.uint8)
+
+
+def extract_regions(image: np.ndarray, min_area: int = 200) -> np.ndarray:
+    """提取画面中的连通区域, 返回与原图同尺寸的区域标签图.
+
+    使用 Canny 边缘 + 形态学闭运算 + connectedComponents。
+    每个像素的值表示所属区域编号 (0=背景)。
+
+    Parameters
+    ----------
+    image : np.ndarray
+        RGB 图像 (H, W, 3)。
+    min_area : int
+        小于此面积的区域被合并到背景。
+
+    Returns
+    -------
+    np.ndarray
+        int32 标签图 (H, W), 0=背景, 1..N=区域编号。
+    """
+    if image.ndim == 2:
+        gray = image
+    else:
+        gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+
+    # Canny 边缘
+    edges = cv2.Canny(gray, 50, 120)
+
+    # 形态学闭运算: 连接近邻边缘形成封闭区域
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel, iterations=2)
+
+    # 连通域
+    num_labels, labels = cv2.connectedComponents(closed, connectivity=8)
+
+    # 过滤小区域 -> 合并到背景 (0)
+    if min_area > 0:
+        for i in range(1, num_labels):
+            area = int(np.sum(labels == i))
+            if area < min_area:
+                labels[labels == i] = 0
+
+        # 重新编号
+        unique = np.unique(labels)
+        remap = np.zeros(unique.max() + 1, dtype=np.int32)
+        for new_id, old_id in enumerate(unique):
+            remap[old_id] = new_id
+        labels = remap[labels]
+
+    return labels.astype(np.int32)
+
+
+def color_regions(image: np.ndarray, labels: np.ndarray,
+                   alpha: float = 0.4) -> np.ndarray:
+    """在原图上叠加半透明区域颜色 + 编号标签.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        原始 RGB 图像 (H, W, 3)。
+    labels : np.ndarray
+        ``extract_regions`` 返回的标签图。
+    alpha : float
+        颜色叠加透明度 (0=原图, 1=纯色块)。
+
+    Returns
+    -------
+    np.ndarray
+        标注后的 RGB 图像。
+    """
+    overlay = image.copy().astype(np.float32)
+    num_regions = int(labels.max())
+
+    for rid in range(1, num_regions + 1):
+        color = _REGION_COLORS[(rid - 1) % len(_REGION_COLORS)].astype(np.float32)
+        mask = (labels == rid)
+        overlay[mask] = overlay[mask] * (1 - alpha) + color * alpha
+
+    result = np.clip(overlay, 0, 255).astype(np.uint8)
+
+    # 在每个区域中心绘制编号
+    for rid in range(1, num_regions + 1):
+        mask = (labels == rid)
+        ys, xs = np.where(mask)
+        if len(ys) < 10:
+            continue
+        cx, cy = int(xs.mean()), int(ys.mean())
+        color = _REGION_COLORS[(rid - 1) % len(_REGION_COLORS)].tolist()
+        # 白色描边 + 彩色文字
+        cv2.putText(result, str(rid), (cx - 8, cy + 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 3)
+        cv2.putText(result, str(rid), (cx - 8, cy + 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 1)
+
+    return result
+
+
+def point_to_region_mask(point: tuple[int, int], labels: np.ndarray,
+                          dilate: int = 3) -> np.ndarray:
+    """将点击坐标转换为该区域的二值 mask.
+
+    Parameters
+    ----------
+    point : (x, y)
+        用户点击坐标。
+    labels : np.ndarray
+        ``extract_regions`` 返回的标签图。
+    dilate : int
+        mask 膨胀像素 (避免边缘留缝)。
+
+    Returns
+    -------
+    np.ndarray
+        uint8 二值 mask (0/255)。
+    """
+    x, y = int(point[0]), int(point[1])
+    h, w = labels.shape[:2]
+    x = max(0, min(w - 1, x))
+    y = max(0, min(h - 1, y))
+
+    region_id = labels[y, x]
+    if region_id == 0:
+        # 点击在背景: 用 floodfill 在原图上扩展
+        return np.zeros((h, w), dtype=np.uint8)
+
+    mask = (labels == region_id).astype(np.uint8) * 255
+
+    if dilate > 0:
+        mask = dilate_mask(mask, pixels=dilate)
+
+    return mask
+
+
+def regions_to_mask(labels: np.ndarray, region_ids: list[int],
+                     dilate: int = 3) -> np.ndarray:
+    """将多个区域编号合并为一个 mask.
+
+    Parameters
+    ----------
+    labels : np.ndarray
+        ``extract_regions`` 返回的标签图。
+    region_ids : list[int]
+        要选中的区域编号列表。
+    dilate : int
+        mask 膨胀像素。
+
+    Returns
+    -------
+    np.ndarray
+        uint8 二值 mask (0/255)。
+    """
+    h, w = labels.shape[:2]
+    mask = np.zeros((h, w), dtype=np.uint8)
+    for rid in region_ids:
+        if rid <= 0:
+            continue
+        mask[labels == rid] = 255
+    if dilate > 0 and mask.any():
+        mask = dilate_mask(mask, pixels=dilate)
+    return mask
+
+
+# ---------------------------------------------------------------------- #
 # 质量评估
 # ---------------------------------------------------------------------- #
 def compute_ssim(img_a: np.ndarray, img_b: np.ndarray) -> float:

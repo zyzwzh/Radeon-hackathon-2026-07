@@ -2,6 +2,7 @@
 
 对选定帧在涂抹区域内按新提示词进行局部重绘。
 SDXL Inpainting + ControlNet (Canny/Depth), 可选 SAM2 mask 精化。
+MiniMax H3 后端使用 instruction-guided edit (无需 mask, 通过提示词描述编辑意图)。
 """
 from __future__ import annotations
 
@@ -44,9 +45,15 @@ _CN_CANNY = "20"
 _CN_DEPTH = "21"
 _CN_SAVE = "15"
 
+# minimax_h3_edit.json 中可修改的节点 ID
+_H3_LOAD_IMAGE = "9"
+_H3_MODEL_NODE = "104"       # MiniMaxH3ImageToVideo
+_H3_KSAMPLER = "17"
+_H3_SAVE = "15"
+
 
 class FrameEditor:
-    """帧级编辑模块 (SDXL Inpainting + ControlNet)."""
+    """帧级编辑模块 (SDXL Inpainting / MiniMax H3)."""
 
     def __init__(self, comfyui_url: str | None = None,
                  client: ComfyUIClient | None = None):
@@ -71,11 +78,15 @@ class FrameEditor:
         seed: int = -1,
         session_id: str | None = None,
         progress_callback=None,
+        backend: str | None = None,
     ) -> dict:
         """对单帧进行局部重绘.
 
         Parameters
         ----------
+        backend : str, optional
+            ``sdxl`` (默认) 或 ``minimax_h3``。
+            H3 使用 instruction-guided edit, mask 仅用于传播参考。
         frame_path : Path
             选定帧路径。
         mask : np.ndarray
@@ -83,9 +94,9 @@ class FrameEditor:
         edit_prompt : str
             编辑提示词。
         controlnet_type : str
-            ``canny`` / ``depth``。
+            ``canny`` / ``depth`` (仅 SDXL)。
         use_controlnet : bool
-            是否启用 ControlNet (False 则纯 inpaint)。
+            是否启用 ControlNet (False 则纯 inpaint, 仅 SDXL)。
 
         Returns
         -------
@@ -98,6 +109,7 @@ class FrameEditor:
 
         frame_path = Path(frame_path)
         edit_cfg = EditConfig()
+        backend = backend or edit_cfg.backend
         controlnet_type = controlnet_type or edit_cfg.controlnet_type
 
         # 会话目录
@@ -108,46 +120,53 @@ class FrameEditor:
         mask_bin = normalize_mask(mask)
         mask_bin = dilate_mask(mask_bin, pixels=3)
 
-        # 保存 mask
+        # 保存 mask (所有后端都需要, 用于传播)
         frame_stem = frame_path.stem
         mask_local = dirs["masks"] / f"{frame_stem}_mask.png"
         save_mask(mask_bin, mask_local)
 
-        # 上传图像与 mask 到 ComfyUI
-        _cb({"type": "status", "message": "上传帧与 mask..."})
+        # 上传帧到 ComfyUI
+        _cb({"type": "status", "message": "上传帧..."})
         img_name = self.client.upload_image(frame_path)
-        mask_name = self.client.upload_mask(mask_local)
-
-        # 选择工作流
-        workflow_name = (
-            "sdxl_inpaint_controlnet.json" if use_controlnet else "sdxl_inpaint.json"
-        )
-        workflow = self.client.load_workflow(workflow_name)
 
         actual_seed = seed if seed is not None and seed >= 0 else int(time.time()) % (2**31)
-
-        # 通用参数
         n_steps = steps if steps is not None else edit_cfg.inpaint_steps
         n_cfg = cfg if cfg is not None else edit_cfg.cfg_scale
         neg = negative_prompt or "blurry, low quality, watermark, text, deformed"
 
-        if use_controlnet:
-            self._configure_controlnet(
-                workflow, edit_prompt, neg, img_name, mask_name,
+        if backend == "minimax_h3":
+            workflow = self.client.load_workflow("minimax_h3_edit.json")
+            self._configure_h3_edit(
+                workflow, edit_prompt, neg, img_name,
                 actual_seed, n_steps, n_cfg, denoising_strength,
-                controlnet_type, controlnet_strength, controlnet_end,
             )
+            model_label = "MiniMax H3"
         else:
-            self._configure_inpaint(
-                workflow, edit_prompt, neg, img_name, mask_name,
-                actual_seed, n_steps, n_cfg, denoising_strength,
+            # SDXL: 需要 mask
+            mask_name = self.client.upload_mask(mask_local)
+            workflow_name = (
+                "sdxl_inpaint_controlnet.json" if use_controlnet
+                else "sdxl_inpaint.json"
             )
+            workflow = self.client.load_workflow(workflow_name)
+            if use_controlnet:
+                self._configure_controlnet(
+                    workflow, edit_prompt, neg, img_name, mask_name,
+                    actual_seed, n_steps, n_cfg, denoising_strength,
+                    controlnet_type, controlnet_strength, controlnet_end,
+                )
+            else:
+                self._configure_inpaint(
+                    workflow, edit_prompt, neg, img_name, mask_name,
+                    actual_seed, n_steps, n_cfg, denoising_strength,
+                )
+            model_label = "SDXL"
 
         # 提交
         _cb({"type": "status", "message": f"提交重绘任务 (seed={actual_seed})..."})
         prompt_id = self.client.queue_prompt(workflow)
 
-        _cb({"type": "status", "message": "SDXL Inpainting 重绘中..."})
+        _cb({"type": "status", "message": f"{model_label} 重绘中..."})
         outputs: list[Path] = []
         for ev in self.client.iter_progress(prompt_id, timeout=600):
             if ev["type"] == "progress":
@@ -186,6 +205,22 @@ class FrameEditor:
     # ------------------------------------------------------------------ #
     # 工作流配置辅助
     # ------------------------------------------------------------------ #
+    def _configure_h3_edit(
+        self, workflow, prompt, negative, img_name,
+        seed, steps, cfg, denoise,
+    ) -> None:
+        """配置 MiniMax H3 编辑工作流 (instruction-guided edit)."""
+        # H3 节点用 prompt 字段, 负向用 CLIPTextEncode 的 text 字段
+        self.client.set_node_param(workflow, _H3_MODEL_NODE,
+                                   "prompt", prompt)
+        self.client.set_node_param(workflow, "14",  # CLIPTextEncode
+                                   "text", negative)
+        self.client.set_node_param(workflow, _H3_LOAD_IMAGE, "image", img_name)
+        self.client.set_node_param(workflow, _H3_KSAMPLER, "seed", seed)
+        self.client.set_node_param(workflow, _H3_KSAMPLER, "steps", steps)
+        self.client.set_node_param(workflow, _H3_KSAMPLER, "cfg", cfg)
+        self.client.set_node_param(workflow, _H3_KSAMPLER, "denoise", denoise)
+
     def _configure_inpaint(
         self, workflow, prompt, negative, img_name, mask_name,
         seed, steps, cfg, denoise,

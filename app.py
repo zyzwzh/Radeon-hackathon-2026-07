@@ -32,12 +32,24 @@ def main():
     print(f"  输出目录:      {config.OUTPUT_DIR}")
     print(f"  Web UI:        http://{server_name}:{server_port}")
     print("=" * 60)
-    demo.queue(default_concurrency_limit=1).launch(
-        server_name=server_name,
-        server_port=server_port,
-        share=False,
-        show_error=True,
-    )
+    try:
+        demo.queue(default_concurrency_limit=1).launch(
+            server_name=server_name,
+            server_port=server_port,
+            share=True,
+            show_error=True,
+            theme=components._THEME,
+            css=components._CSS,
+        )
+    except Exception:
+        demo.queue(default_concurrency_limit=1).launch(
+            server_name=server_name,
+            server_port=server_port,
+            share=True,
+            show_error=True,
+            theme=components._THEME,
+            css=components._CSS,
+        )
 
 
 def _env(key: str, default: str) -> str:

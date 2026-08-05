@@ -89,6 +89,7 @@ class EditPropagator:
         ssim_threshold: float | None = None,
         session_id: str | None = None,
         progress_callback=None,
+        direction: str = "bidirectional",
     ) -> dict:
         """将关键帧编辑传播到相邻帧.
 
@@ -98,6 +99,9 @@ class EditPropagator:
             关键帧索引 (1-based)。
         mask : np.ndarray
             编辑区域的 mask (与帧同尺寸, 白色为编辑区)。
+        direction : str
+            传播方向: "forward" (仅后续帧), "backward" (仅前序帧),
+            "bidirectional" (双向, 默认)。
 
         Returns
         -------
@@ -139,9 +143,16 @@ class EditPropagator:
                 interpolation=cv2.INTER_NEAREST,
             )
 
-        # 待传播索引 (前后各 prop_range 帧, 排除关键帧本身)
-        lo = max(1, frame_index - prop_range)
-        hi = min(n, frame_index + prop_range)
+        # 待传播索引 (根据方向选择前序/后续/双向, 排除关键帧本身)
+        if direction == "forward":
+            lo = frame_index + 1
+            hi = min(n, frame_index + prop_range)
+        elif direction == "backward":
+            lo = max(1, frame_index - prop_range)
+            hi = frame_index - 1
+        else:  # bidirectional
+            lo = max(1, frame_index - prop_range)
+            hi = min(n, frame_index + prop_range)
         target_indices = [i for i in range(lo, hi + 1) if i != frame_index]
 
         # 先把关键帧编辑结果写入传播目录 (本身无需传播)
@@ -212,10 +223,10 @@ class EditPropagator:
             # 这里用 warped 与 blended 的 SSIM 评估传播一致性
             ssim_val = compute_local_ssim(blended, orig_img, combined_mask)
             # SSIM 越低说明变化越大 (符合编辑预期), 但过低可能为瑕疵
-            # 此处把 ssim_val 解释为"与原图差异", 反转为质量分
+            # 将 SSIM 反转为质量分: 接近 1 为高质, 远离 1 为低质
             quality = 1.0 - min(1.0, abs(1.0 - ssim_val))
-            quality_scores[idx] = float(ssim_val)
-            if ssim_val < ssim_thr:
+            quality_scores[idx] = quality
+            if quality < ssim_thr:
                 low_quality.append(idx)
             propagated.append(idx)
 
