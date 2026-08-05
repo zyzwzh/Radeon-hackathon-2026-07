@@ -289,6 +289,84 @@ class FrameForgeSession:
 
 
 # ---------------------------------------------------------------------- #
+# 全局会话持久化 — 断线重连后自动恢复
+# ---------------------------------------------------------------------- #
+_GLOBAL_SESSION: dict = {}
+
+
+def _sync_to_global(session: FrameForgeSession):
+    """把 session 的可序列化字段同步到全局存储。"""
+    _GLOBAL_SESSION.update({
+        "session_id": session.session_id,
+        "video_path": session.video_path,
+        "original_video_path": session.original_video_path,
+        "frames_dir": session.frames_dir,
+        "frame_count": session.frame_count,
+        "fps": session.fps,
+        "resolution": session.resolution,
+        "current_frame_index": session.current_frame_index,
+        "edited_frames": dict(session.edited_frames),
+        "masks": dict(session.masks),
+        "propagated_dir": session.propagated_dir,
+        "propagated_indices": list(session.propagated_indices),
+        "_edit_backend": session._edit_backend,
+        "output_video_path": session.output_video_path,
+    })
+
+
+def _restore_from_global(session: FrameForgeSession):
+    """从全局存储恢复 session 字段。"""
+    if not _GLOBAL_SESSION:
+        return
+    session.session_id = _GLOBAL_SESSION.get("session_id", session.session_id)
+    session.video_path = _GLOBAL_SESSION.get("video_path")
+    session.original_video_path = _GLOBAL_SESSION.get("original_video_path")
+    session.frames_dir = _GLOBAL_SESSION.get("frames_dir")
+    session.frame_count = _GLOBAL_SESSION.get("frame_count", 0)
+    session.fps = _GLOBAL_SESSION.get("fps", 16)
+    session.resolution = _GLOBAL_SESSION.get("resolution", (832, 480))
+    session.current_frame_index = _GLOBAL_SESSION.get("current_frame_index", 1)
+    session.edited_frames = dict(_GLOBAL_SESSION.get("edited_frames", {}))
+    session.masks = dict(_GLOBAL_SESSION.get("masks", {}))
+    session.propagated_dir = _GLOBAL_SESSION.get("propagated_dir")
+    session.propagated_indices = list(_GLOBAL_SESSION.get("propagated_indices", []))
+    session._edit_backend = _GLOBAL_SESSION.get("_edit_backend", "sdxl")
+    session.output_video_path = _GLOBAL_SESSION.get("output_video_path")
+
+
+def handle_restore_session(st: FrameForgeSession | None = None):
+    """页面加载/重连时恢复 UI 状态。"""
+    import gradio as gr
+    st = st or FrameForgeSession()
+    if not _GLOBAL_SESSION or not _GLOBAL_SESSION.get("frames_dir"):
+        return (st, None, gr.Slider(minimum=1, maximum=2, value=1),
+                None, None, "")
+
+    _restore_from_global(st)
+
+    # 重建 UI 组件
+    gallery = _build_gallery(st) if st.has_video() else None
+    frame = _load_frame(st, st.current_frame_index) if st.has_video() else None
+    max_f = max(2, st.frame_count)
+    idx = min(st.current_frame_index, max_f)
+
+    # 区域标注
+    region_canvas = None
+    region_info = ""
+    if frame is not None:
+        try:
+            labels = extract_regions(frame)
+            st.region_labels = labels
+            region_canvas = color_regions(frame, labels)
+            region_info = f"已自动提取区域，点击右侧图片选择编辑区域"
+        except Exception:
+            pass
+
+    slider = gr.Slider(minimum=1, maximum=max_f, value=idx)
+    return st, gallery, slider, frame, region_canvas, region_info
+
+
+# ---------------------------------------------------------------------- #
 # GPU 状态
 # ---------------------------------------------------------------------- #
 def handler_gpu_status() -> str:

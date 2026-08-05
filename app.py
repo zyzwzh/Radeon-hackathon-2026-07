@@ -36,7 +36,7 @@ def main():
         demo.queue(default_concurrency_limit=1).launch(
             server_name=server_name,
             server_port=server_port,
-            share=False,
+            share=True,
             show_error=True,
             theme=components._THEME,
             css=components._CSS,
