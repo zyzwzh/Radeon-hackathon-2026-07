@@ -63,13 +63,12 @@ def _via_rocm_smi() -> GPUInfo:
         if m:
             info.name = m.group(1).strip()
 
-        # VRAM (字节)
-        used = re.findall(r"VRAM Total Memory \(B\):\s*(\d+)", out)
+        # VRAM (字节) - rocm-smi 输出 total 和 used 两行
         total = re.findall(r"VRAM Total Memory \(B\):\s*(\d+)", out)
-        # rocm-smi 输出格式可能不同, 兼容多种
+        used_m = re.findall(r"VRAM Total Used Memory \(B\):\s*(\d+)", out)
+        # 兼容其他 rocm-smi 输出格式
         if not total:
             total = re.findall(r"Memory\(B\):\s*total\s*(\d+)", out, re.I)
-        used_m = re.findall(r"VRAM Total Used Memory \(B\):\s*(\d+)", out)
         if not used_m:
             used_m = re.findall(r"Memory\(B\):\s*used\s*(\d+)", out, re.I)
 

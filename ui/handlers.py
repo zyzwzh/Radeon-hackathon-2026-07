@@ -30,7 +30,13 @@ from core.frame_utils import (
 from core.video_composer import VideoComposer
 from core.video_generator import VideoGenerator
 from utils.gpu_monitor import format_gpu_status, get_gpu_info
-from utils.image_utils import normalize_mask
+from utils.image_utils import (
+    color_regions,
+    extract_regions,
+    normalize_mask,
+    point_to_region_mask,
+    regions_to_mask,
+)
 from utils.video_utils import read_frame
 
 
@@ -50,7 +56,7 @@ def _mock_generate_frames(
     session_id: str, prompt: str, duration: int,
     resolution: tuple, fps: int,
 ) -> dict:
-    """生成占位帧 + 占位 MP4."""
+    """生成帧 + MP4。ComfyUI 可用时用 SDXL txt2img 真实生成，否则画占位图。"""
     from PIL import Image, ImageDraw, ImageFont
 
     dirs = ensure_session_dirs(session_id)
@@ -59,30 +65,57 @@ def _mock_generate_frames(
     num_frames = max(9, int(duration * fps))
     num_frames = ((num_frames - 1) // 4) * 4 + 1  # 4k+1
 
-    # 截取提示词前 20 字
-    short_prompt = prompt[:20] + "..." if len(prompt) > 20 else prompt
+    # 尝试用 ComfyUI + SDXL 生成真实图片
+    use_comfyui = _check_comfyui()
+    base_image = None
+
+    if use_comfyui:
+        try:
+            import json, requests, time as _time
+            from backend.comfyui_client import ComfyUIClient
+
+            client = ComfyUIClient("http://127.0.0.1:8188",
+                                   output_dir=dirs["frames"])
+            workflow = client.load_workflow("sdxl_txt2img.json")
+            client.set_node_param(workflow, "6", "text", prompt)
+            client.set_node_param(workflow, "7", "text",
+                "blurry, low quality, watermark, text, deformed, frameforge, label")
+            client.set_node_param(workflow, "5", "width", width)
+            client.set_node_param(workflow, "5", "height", height)
+            client.set_node_param(workflow, "11", "seed",
+                                  int(_time.time()) % (2**31))
+
+            prompt_id = client.queue_prompt(workflow)
+            # 轮询等待结果
+            for _ in range(60):
+                _time.sleep(2)
+                hist = client.get_history(prompt_id)
+                if hist:
+                    outputs = client.get_output(prompt_id)
+                    if outputs:
+                        base_image = Image.open(outputs[0]).convert("RGB")
+                        break
+        except Exception:
+            base_image = None
 
     for i in range(1, num_frames + 1):
-        img = Image.new("RGB", (width, height), (20, 30, 60))
-        draw = ImageDraw.Draw(img)
-        # 渐变背景
-        for y in range(height):
-            ratio = y / height
-            r = int(20 + ratio * 60)
-            g = int(30 + ratio * 80)
-            b = int(60 + ratio * 100)
-            draw.line([(0, y), (width, y)], fill=(r, g, b))
-        # 文字
-        try:
-            font_lg = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 32)
-            font_sm = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 16)
-        except Exception:
-            font_lg = ImageFont.load_default()
-            font_sm = ImageFont.load_default()
-
-        draw.text((width // 2 - 80, height // 2 - 30), "FrameForge", fill=(255, 255, 255), font=font_lg)
-        draw.text((width // 2 - 100, height // 2 + 10), short_prompt, fill=(200, 200, 200), font=font_sm)
-        draw.text((width // 2 - 60, height // 2 + 40), f"Frame {i}/{num_frames}", fill=(150, 150, 150), font=font_sm)
+        if base_image is not None:
+            # 用 SDXL 生成的真实图片，加轻微亮度变化模拟视频
+            img = base_image.copy()
+            arr = np.array(img)
+            factor = 1.0 + 0.05 * (i - num_frames / 2) / num_frames
+            arr = (arr * factor).clip(0, 255).astype(np.uint8)
+            img = Image.fromarray(arr)
+        else:
+            # 回退：画占位图（不含 FrameForge 文字）
+            img = Image.new("RGB", (width, height), (30, 40, 70))
+            draw = ImageDraw.Draw(img)
+            for y in range(height):
+                ratio = y / height
+                r = int(20 + ratio * 60)
+                g = int(30 + ratio * 80)
+                b = int(60 + ratio * 100)
+                draw.line([(0, y), (width, y)], fill=(r, g, b))
 
         img.save(frames_dir / f"frame_{i:05d}.png")
 
@@ -220,6 +253,17 @@ class FrameForgeSession:
     # 最后一次输出
     output_video_path: str | None = None
 
+    # 编辑后端 (跟随生成后端: sdxl / minimax_h3)
+    _edit_backend: str = "sdxl"
+
+    # 区域选择 (替代画笔)
+    region_labels: np.ndarray | None = None  # 当前帧的区域标签图
+    selected_regions: list = None  # 选中的区域编号列表
+
+    def __post_init__(self):
+        if self.selected_regions is None:
+            self.selected_regions = []
+
     def generator(self) -> VideoGenerator:
         if self._generator is None:
             self._generator = VideoGenerator()
@@ -273,8 +317,10 @@ def handle_generate(
     duration: int,
     resolution_choice: str,
     seed: int,
-    progress=None,
     state: FrameForgeSession | None = None,
+    progress=None,
+    backend: str = "wan21",
+    steps: int | None = None,
 ):
     """生成视频并拆帧, 返回时间轴/gallery/帧预览等更新."""
     state = state or FrameForgeSession()
@@ -307,11 +353,37 @@ def handle_generate(
     try:
         # 检查 ComfyUI 是否可用
         comfyui_ok = _check_comfyui()
+        use_mock = not comfyui_ok
 
-        if not comfyui_ok:
-            # Mock 模式：ComfyUI 不可用时生成占位内容
+        if comfyui_ok:
+            # 真实模式：尝试调用 Wan2.1 生成
+            try:
+                ref_path = None
+                if reference_image is not None:
+                    ref_path = _save_pil_or_path(reference_image)
+
+                result = state.generator().generate(
+                    prompt=prompt.strip(),
+                    reference_image=ref_path,
+                    duration=int(duration),
+                    resolution=resolution,
+                    seed=int(seed),
+                    fps=state.fps,
+                    session_id=state.session_id,
+                    progress_callback=cb,
+                    backend=backend,
+                    steps=steps,
+                )
+            except Exception as gen_e:
+                # Wan2.1 模型不可用，回退到 Mock 生成
+                use_mock = True
+                if progress is not None:
+                    progress(0.1, desc=f"Wan2.1 不可用({gen_e}), 切换 Mock 生成...")
+
+        if use_mock:
+            # Mock 模式生成占位帧
             if progress is not None:
-                progress(0.2, desc="Mock 模式: 生成占位帧...")
+                progress(0.2, desc="生成占位帧...")
             time.sleep(0.5)
 
             result = _mock_generate_frames(
@@ -323,27 +395,7 @@ def handle_generate(
             )
 
             if progress is not None:
-                progress(0.8, desc="Mock 模式: 合成视频...")
-                progress(1.0, desc="完成")
-
-        else:
-            # 真实模式：调用 ComfyUI
-            ref_path = None
-            if reference_image is not None:
-                ref_path = _save_pil_or_path(reference_image)
-
-            result = state.generator().generate(
-                prompt=prompt.strip(),
-                reference_image=ref_path,
-                duration=int(duration),
-                resolution=resolution,
-                seed=int(seed),
-                fps=state.fps,
-                session_id=state.session_id,
-                progress_callback=cb,
-            )
-
-            if progress is not None:
+                progress(0.8, desc="合成视频...")
                 progress(1.0, desc="完成")
 
         state.video_path = result["video_path"]
@@ -357,19 +409,26 @@ def handle_generate(
         state.masks.clear()
         state.propagated_dir = None
         state.propagated_indices.clear()
+        # 编辑后端跟随生成后端
+        state._edit_backend = "minimax_h3" if backend == "minimax_h3" else "sdxl"
 
         # 构建时间轴缩略图 gallery
         gallery = _build_gallery(state)
         # 当前帧预览
         first_frame = _load_frame(state, 1)
-        mode_tag = "Mock 模式" if not comfyui_ok else "ComfyUI"
+        if use_mock and comfyui_ok:
+            mode_tag = "Mock帧 + ComfyUI编辑"
+        elif use_mock:
+            mode_tag = "Mock 模式"
+        else:
+            mode_tag = "ComfyUI"
         status = (f"[{mode_tag}] 生成完成: {state.frame_count} 帧, "
                   f"{state.fps} fps, {Path(state.video_path).name}")
-        return state, status, gallery, 1, first_frame, first_frame
+        return state, status, gallery, 1, first_frame
 
     except Exception as e:
         err = f"生成失败: {e}"
-        return state, err, None, 1, None, None
+        return state, err, None, 1, None
 
 
 def handle_import_video(video_file, state: FrameForgeSession | None = None):
@@ -415,33 +474,172 @@ def handle_frame_select(
     frame_index: int,
     state: FrameForgeSession | None = None,
 ):
-    """时间轴滑块变化: 返回当前帧预览 + 画板背景."""
+    """时间轴滑块变化: 返回当前帧预览 + 区域标注画布 + 区域信息.
+
+    替代旧画笔: 加载帧后自动 ``extract_regions`` 提取连通区域,
+    ``color_regions`` 生成可点击的标注图, 标签存入 ``state.region_labels``。
+    """
     state = state or FrameForgeSession()
     if not state.has_video():
-        return state, "请先生成或导入视频", None, None
+        state.region_labels = None
+        state.selected_regions = []
+        return state, "请先生成或导入视频", None, None, None
     idx = int(frame_index)
     idx = max(1, min(state.frame_count, idx))
     state.current_frame_index = idx
 
     # 优先显示已编辑/已传播的帧
     frame_img = _load_frame_for_display(state, idx)
-    original = _load_frame(state, idx)  # 原始帧作为画板背景
+
+    # 提取连通区域并用颜色标注 (替代旧画笔)
+    region_canvas = None
+    region_info = ""
+    if frame_img is not None:
+        try:
+            labels = extract_regions(frame_img)
+            state.region_labels = labels
+            state.selected_regions = []
+            region_canvas = _render_region_canvas(state, frame_img, labels)
+            num_regions = int(labels.max())
+            region_info = (
+                f"检测到 {num_regions} 个区域; "
+                f"点击画面中的彩色区域以选择要编辑的范围"
+            )
+        except Exception as e:
+            state.region_labels = None
+            state.selected_regions = []
+            region_canvas = frame_img
+            region_info = f"区域提取失败: {e}"
+    else:
+        state.region_labels = None
+        state.selected_regions = []
+        region_info = "无法加载该帧"
+
     status = f"当前帧: {idx} / {state.frame_count}"
-    return state, status, frame_img, original
+    return state, status, frame_img, region_canvas, region_info
+
+
+def _render_region_canvas(
+    state: FrameForgeSession,
+    frame_img: np.ndarray | None = None,
+    labels: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """渲染区域标注图: 所有区域半透明着色, 选中的区域加亮高光.
+
+    未选中区域使用 alpha=0.3 着色; 选中区域向白色混合 (alpha=0.5)
+    以呈现更亮的高光, 便于辨认。
+    """
+    if labels is None:
+        labels = state.region_labels
+    if labels is None:
+        return frame_img
+    if frame_img is None:
+        frame_img = _load_frame(state, state.current_frame_index)
+    if frame_img is None:
+        return None
+
+    canvas = color_regions(frame_img, labels, alpha=0.3)
+
+    if state.selected_regions:
+        arr = canvas.astype(np.float32)
+        for rid in state.selected_regions:
+            if rid <= 0:
+                continue
+            rmask = labels == rid
+            if not rmask.any():
+                continue
+            # 选中区域叠加更亮的高光 (向白色混合)
+            arr[rmask] = arr[rmask] * 0.5 + 255.0 * 0.5
+        canvas = np.clip(arr, 0, 255).astype(np.uint8)
+
+    return canvas
+
+
+def _region_summary(state: FrameForgeSession) -> str:
+    """返回已选区域的文字摘要."""
+    if not state.selected_regions:
+        return "未选区域"
+    ids = sorted(int(r) for r in state.selected_regions)
+    return "已选区域: " + ", ".join(str(i) for i in ids)
+
+
+def handle_region_click(evt, state: FrameForgeSession | None = None):
+    """点击区域标注图: 切换该区域的选中状态.
+
+    接收 gradio SelectData 事件, ``evt.index`` 为 ``[x, y]`` 坐标。
+    使用 ``point_to_region_mask`` 定位点击命中的区域, 并在
+    ``state.selected_regions`` 中切换其编号。
+    返回 ``(state, region_canvas, summary)``。
+    """
+    state = state or FrameForgeSession()
+    if state.region_labels is None:
+        return state, None, "请先选择帧"
+
+    idx = evt.index if evt is not None else None
+    if not idx or len(idx) < 2:
+        return state, _render_region_canvas(state), _region_summary(state)
+
+    x, y = int(idx[0]), int(idx[1])
+    labels = state.region_labels
+    h, w = labels.shape[:2]
+    if x < 0 or x >= w or y < 0 or y >= h:
+        return state, _render_region_canvas(state), _region_summary(state)
+
+    # 用 point_to_region_mask 找到点击位置所属区域
+    clicked_mask = point_to_region_mask((x, y), labels)
+    region_id = int(labels[y, x])
+
+    if region_id == 0 or clicked_mask.max() == 0:
+        # 点中背景, 不做切换
+        return state, _render_region_canvas(state), _region_summary(state)
+
+    if region_id in state.selected_regions:
+        state.selected_regions.remove(region_id)
+    else:
+        state.selected_regions.append(region_id)
+
+    region_canvas = _render_region_canvas(state)
+    summary = _region_summary(state)
+    return state, region_canvas, summary
+
+
+def _get_frame_filepath(state: FrameForgeSession, idx: int):
+    """返回 ImageEditor 兼容的字典格式（避免读取大图到内存）."""
+    if not state.has_video():
+        return None
+    fp = None
+    if state.propagated_dir:
+        p = frame_path(idx, state.propagated_dir)
+        if Path(p).exists():
+            fp = p
+    if fp is None and idx in state.edited_frames and Path(state.edited_frames[idx]).exists():
+        fp = state.edited_frames[idx]
+    if fp is None:
+        p = frame_path(idx, state.frames_dir)
+        if Path(p).exists():
+            fp = p
+    if fp is None:
+        return None
+    return {"background": str(fp), "layers": [], "composite": str(fp)}
 
 
 def handle_apply_edit(
-    sketch_editor,
     edit_prompt: str,
     controlnet_type: str,
     denoise_strength: float,
     use_controlnet: bool,
     propagation_range: int,
     auto_propagate: bool,
-    progress=None,
+    prop_mode: str = "bidirectional",
     state: FrameForgeSession | None = None,
+    progress=None,
 ):
-    """应用局部重绘 + (可选) 自动传播."""
+    """应用局部重绘 + (可选) 自动传播.
+
+    使用 ``state.selected_regions`` + ``regions_to_mask`` 生成编辑 mask
+    (替代旧画笔 sketch)。``prop_mode`` 控制传播方向:
+    ``"none"`` / ``"forward"`` / ``"bidirectional"``。
+    """
     state = state or FrameForgeSession()
     if not state.has_video():
         return state, "请先生成或导入视频", None, None, None, None
@@ -450,10 +648,12 @@ def handle_apply_edit(
         return state, "请输入编辑提示词", None, None, None, None
 
     idx = state.current_frame_index
-    # 从 sketch 提取 mask
-    mask = _extract_mask_from_sketch(sketch_editor)
+    # 从已选区域生成 mask (替代旧画笔 sketch)
+    if state.region_labels is None or not state.selected_regions:
+        return state, "请先在画面上点击选择要编辑的区域", None, None, None, None
+    mask = regions_to_mask(state.region_labels, state.selected_regions)
     if mask is None or mask.max() == 0:
-        return state, "请在画板上涂抹要编辑的区域", None, None, None, None
+        return state, "所选区域无效, 请重新点击选择", None, None, None, None
 
     orig_frame_path = frame_path(idx, state.frames_dir)
 
@@ -493,6 +693,7 @@ def handle_apply_edit(
                 use_controlnet=bool(use_controlnet),
                 session_id=state.session_id,
                 progress_callback=cb,
+                backend=getattr(state, '_edit_backend', 'sdxl'),
             )
 
         edited_path = result["edited_frame_path"]
@@ -501,21 +702,29 @@ def handle_apply_edit(
 
         edited_img = read_frame(edited_path)
 
-        # 自动传播
+        # 自动传播: ComfyUI 可用时尝试真实 RAFT 传播, 失败则回退到 Mock
         propagated_gallery = None
         propagate_status = ""
-        if auto_propagate:
-            if comfyui_ok:
-                prop_result = _do_propagate(
-                    state, idx, mask, propagation_range, progress,
-                )
-            else:
-                # Mock 传播：直接复制编辑图到相邻帧
-                _mock_propagate(state, idx, propagation_range)
-            propagated_gallery = _build_gallery(state, use_propagated=True)
-            propagate_status = (
-                f"传播完成: {len(state.propagated_indices)} 帧"
+        if auto_propagate and prop_mode != "none":
+            direction = (
+                prop_mode if prop_mode in ("forward", "backward", "bidirectional")
+                else "bidirectional"
             )
+            try:
+                _do_propagate(state, idx, mask, propagation_range, progress,
+                              direction=direction)
+                propagated_gallery = _build_gallery(state, use_propagated=True)
+                propagate_status = (
+                    f"传播完成({direction}): {len(state.propagated_indices)} 帧"
+                )
+            except Exception as prop_e:
+                # RAFT 传播失败 (如 ROCm segfault), 回退到 Mock 传播
+                _mock_propagate(state, idx, propagation_range)
+                propagated_gallery = _build_gallery(state, use_propagated=True)
+                propagate_status = (
+                    f"传播完成(Mock): {len(state.propagated_indices)} 帧 "
+                    f"(RAFT 不可用: {prop_e})"
+                )
 
         before_img = _load_frame(state, idx)
         mode_tag = "Mock" if not comfyui_ok else "ComfyUI"
@@ -530,8 +739,8 @@ def handle_apply_edit(
 
 def handle_propagate(
     propagation_range: int,
-    progress=None,
     state: FrameForgeSession | None = None,
+    progress=None,
 ):
     """手动触发传播 (基于最近一次编辑)."""
     state = state or FrameForgeSession()
@@ -558,8 +767,13 @@ def handle_propagate(
         return state, f"传播失败: {e}", None
 
 
-def _do_propagate(state, idx, mask, propagation_range, progress):
-    """执行传播 (内部)."""
+def _do_propagate(state, idx, mask, propagation_range, progress,
+                  direction="bidirectional"):
+    """执行传播 (内部).
+
+    ``direction`` 透传给 ``EditPropagator.propagate``, 取值
+    ``"forward"`` / ``"backward"`` / ``"bidirectional"``。
+    """
     def cb(ev):
         if progress is not None:
             if ev.get("type") == "progress":
@@ -576,6 +790,7 @@ def _do_propagate(state, idx, mask, propagation_range, progress):
         propagation_range=int(propagation_range),
         session_id=state.session_id,
         progress_callback=cb,
+        direction=direction,
     )
     state.propagated_dir = result["propagated_frames_dir"]
     state.propagated_indices = result["propagated_indices"]
@@ -600,8 +815,8 @@ def handle_compare(
 
 def handle_export(
     keep_audio: bool,
-    progress=None,
     state: FrameForgeSession | None = None,
+    progress=None,
 ):
     """导出最终视频."""
     state = state or FrameForgeSession()
@@ -697,22 +912,29 @@ def _load_mask(state: FrameForgeSession, idx: int):
 
 
 def _build_gallery(state: FrameForgeSession, use_propagated: bool = False):
-    """构建时间轴缩略图 gallery (list of (image, caption))."""
+    """构建时间轴缩略图 gallery。返回文件路径列表（不读取到内存）。
+
+    当 use_propagated=True 时, 优先显示传播/编辑后的帧而非原始帧。
+    """
     if not state.has_video():
         return None
     frames = list_frames(state.frames_dir)
-    # 限制缩略图数量, 避免大视频卡 UI
     step = max(1, len(frames) // 32)
     gallery = []
     for i, fp in enumerate(frames, start=1):
         if (i - 1) % step != 0 and i != state.current_frame_index:
             continue
-        try:
-            img = read_frame(fp)
-        except Exception:
-            continue
         caption = _frame_caption(state, i)
-        gallery.append((img, caption))
+        # 优先使用传播/编辑后的帧作为缩略图
+        display_path = str(fp)
+        if use_propagated:
+            if state.propagated_dir:
+                prop_p = frame_path(i, state.propagated_dir)
+                if Path(prop_p).exists():
+                    display_path = str(prop_p)
+            elif i in state.edited_frames and Path(state.edited_frames[i]).exists():
+                display_path = state.edited_frames[i]
+        gallery.append((display_path, caption))
     return gallery
 
 

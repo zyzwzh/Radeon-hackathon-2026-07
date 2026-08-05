@@ -38,6 +38,8 @@ def main():
             server_port=server_port,
             share=False,
             show_error=True,
+            theme=components._THEME,
+            css=components._CSS,
         )
     except Exception:
         demo.queue(default_concurrency_limit=1).launch(
@@ -45,6 +47,8 @@ def main():
             server_port=server_port,
             share=True,
             show_error=True,
+            theme=components._THEME,
+            css=components._CSS,
         )
 
 

@@ -83,7 +83,10 @@ class ComfyUIClient:
         if not p.exists():
             raise ComfyUIError(f"工作流模板不存在: {p}")
         with p.open("r", encoding="utf-8") as f:
-            return json.load(f)
+            wf = json.load(f)
+        # 移除非节点字段 (如 _comment), 否则 ComfyUI 会把它当节点处理报错
+        wf.pop("_comment", None)
+        return wf
 
     @staticmethod
     def set_node_param(workflow: dict, node_id: str, key: str, value: Any) -> dict:
@@ -227,16 +230,9 @@ class ComfyUIClient:
     # 等待完成
     # ------------------------------------------------------------------ #
     def wait_for_result(self, prompt_id: str, timeout: int = 600) -> dict:
-        """阻塞等待 prompt 完成, 返回历史记录.
-
-        优先用 WebSocket 实时监听进度, 失败则回退到轮询。
-        """
+        """阻塞等待 prompt 完成, 返回历史记录 (轮询模式)."""
         deadline = time.time() + timeout
-        try:
-            return self._wait_via_websocket(prompt_id, deadline)
-        except Exception:
-            # WebSocket 不可用时回退到轮询
-            return self._wait_via_polling(prompt_id, deadline)
+        return self._wait_via_polling(prompt_id, deadline)
 
     def _wait_via_websocket(self, prompt_id: str, deadline: float) -> dict:
         import websocket  # 惰性导入
@@ -286,60 +282,93 @@ class ComfyUIClient:
                       ) -> Iterator[dict]:
         """生成器: 产出进度事件, 完成时产出 ``{"done": True, "outputs": [...]}``.
 
-        事件格式:
-          - ``{"type": "progress", "value": 0-1, "node": "...", "prompt_id": "..."}``
-          - ``{"type": "executing", "node": "...", "prompt_id": "..."}``
-          - ``{"type": "done", "outputs": [Path, ...]}``
-          - ``{"type": "error", "message": "..."}``
+        优先使用 WebSocket 获取实时进度 (节点执行 / 采样进度),
+        不可用时回退到轮询模式。
         """
         deadline = time.time() + timeout
         try:
-            import websocket  # 惰性导入
-            ws = websocket.create_connection(
-                f"{self.ws_url}/ws?clientId={self._client_id}",
-                timeout=max(5, int(deadline - time.time())),
-            )
-        except Exception as e:
-            # 回退轮询
-            while time.time() < deadline:
-                history = self.get_history(prompt_id)
-                if history:
-                    yield {"type": "done",
-                           "outputs": self.get_output(prompt_id)}
-                    return
-                time.sleep(1.0)
-            yield {"type": "error", "message": f"超时: {e}"}
-            return
+            yield from self._iter_via_websocket(prompt_id, deadline)
+        except Exception:
+            # WebSocket 不可用, 回退到轮询
+            yield from self._iter_via_polling(prompt_id, deadline)
 
+    def _iter_via_websocket(self, prompt_id: str,
+                            deadline: float) -> Iterator[dict]:
+        """通过 WebSocket 获取实时进度事件."""
+        import websocket  # 惰性导入
+        ws = websocket.create_connection(
+            f"{self.ws_url}/ws?clientId={self._client_id}",
+            timeout=max(5, int(deadline - time.time())),
+        )
         try:
             while time.time() < deadline:
                 ws.settimeout(max(1, int(deadline - time.time())))
                 try:
                     msg = json.loads(ws.recv())
-                except websocket.WebSocketTimeoutException:
-                    continue
-                mtype = msg.get("type")
+                except Exception:
+                    # WebSocket 超时或错误, 回退到轮询
+                    break
+
+                msg_type = msg.get("type")
                 data = msg.get("data", {})
-                if mtype == "progress" and data.get("prompt_id") == prompt_id:
-                    total = max(1, data.get("max", 1))
-                    yield {"type": "progress",
-                           "value": data.get("value", 0) / total,
-                           "prompt_id": prompt_id}
-                elif mtype == "executing" and data.get("prompt_id") == prompt_id:
-                    if data.get("node") is None:
-                        yield {"type": "done",
-                               "outputs": self.get_output(prompt_id)}
+
+                if msg_type == "progress":
+                    # 采样进度: {value, max, prompt_id}
+                    if data.get("prompt_id") == prompt_id:
+                        value = data.get("value", 0)
+                        max_val = data.get("max", 1)
+                        ratio = value / max_val if max_val > 0 else 0
+                        yield {"type": "progress", "value": ratio,
+                               "message": f"采样中 {int(ratio * 100)}%"}
+                elif msg_type == "executing":
+                    node = data.get("node")
+                    if data.get("prompt_id") == prompt_id:
+                        if node is None:
+                            # 执行完毕
+                            yield {"type": "done",
+                                   "outputs": self.get_output(prompt_id)}
+                            return
+                        yield {"type": "executing", "node": node}
+                elif msg_type == "execution_error":
+                    if data.get("prompt_id") == prompt_id:
+                        yield {"type": "error",
+                               "message": data.get("exception_message",
+                                                   "unknown error")}
                         return
-                    yield {"type": "executing",
-                           "node": data.get("node"),
-                           "prompt_id": prompt_id}
-                elif mtype == "execution_error" and data.get("prompt_id") == prompt_id:
-                    yield {"type": "error",
-                           "message": data.get("exception_message", "unknown")}
-                    return
-            yield {"type": "error", "message": "超时"}
+                elif msg_type == "execution_cached":
+                    # 缓存命中, 跳过
+                    pass
+            # 超时后回退到轮询
+            yield from self._iter_via_polling(prompt_id, deadline)
         finally:
             ws.close()
+
+    def _iter_via_polling(self, prompt_id: str,
+                         deadline: float) -> Iterator[dict]:
+        """轮询模式: 周期性检查 ComfyUI 队列状态."""
+        interval = 1.0
+        while time.time() < deadline:
+            # 检查队列状态以获取执行进度
+            try:
+                status = self.get_status()
+                running = status.get("queue_running", [])
+                if running:
+                    for item in running:
+                        if isinstance(item, list) and len(item) > 3:
+                            node = item[3]
+                            yield {"type": "executing", "node": str(node)}
+                            break
+            except Exception:
+                pass
+
+            history = self.get_history(prompt_id)
+            if history:
+                yield {"type": "done",
+                       "outputs": self.get_output(prompt_id)}
+                return
+            yield {"type": "status", "message": "等待推理..."}
+            time.sleep(interval)
+        yield {"type": "error", "message": "超时"}
 
 
 # 模块级单例 (惰性)

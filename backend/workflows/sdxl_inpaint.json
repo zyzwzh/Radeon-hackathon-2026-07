@@ -1,15 +1,8 @@
 {
-  "_comment": "SDXL Inpainting 工作流 (ComfyUI API 格式, 无 ControlNet). 可修改节点: '4'(checkpoint), '6'(正向prompt), '7'(负向prompt), '9'(输入图像), '10'(mask图像), '11'(seed), '12'(steps), '13'(cfg), '14'(denoise). 输出节点: '15'(SaveImage).",
   "4": {
     "class_type": "CheckpointLoaderSimple",
     "inputs": {
-      "ckpt_name": "sdxl_inpaint.safetensors"
-    }
-  },
-  "5": {
-    "class_type": "VAELoader",
-    "inputs": {
-      "vae_name": "sdxl_vae.safetensors"
+      "ckpt_name": "sd_xl_base_1.0.safetensors"
     }
   },
   "6": {
@@ -57,8 +50,8 @@
     "class_type": "VAEEncodeForInpaint",
     "inputs": {
       "pixels": ["9", 0],
-      "vae": ["5", 0],
-      "mask": ["10", 0],
+      "vae": ["4", 2],
+      "mask": ["10", 1],
       "grow_mask_by": 6
     }
   },
@@ -66,7 +59,7 @@
     "class_type": "VAEDecode",
     "inputs": {
       "samples": ["11", 0],
-      "vae": ["5", 0]
+      "vae": ["4", 2]
     }
   },
   "15": {

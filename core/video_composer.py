@@ -58,7 +58,8 @@ class VideoComposer:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # 物化最终帧序列到临时目录
-        final_dir = Path(original_frames_dir).parent.parent / "final_frames" / session_id
+        from config import FINAL_DIR
+        final_dir = FINAL_DIR.parent / "final_frames" / session_id
         materialized = materialize_final_sequence(
             original_frames_dir, edited_indices, propagated_dir, final_dir,
         )

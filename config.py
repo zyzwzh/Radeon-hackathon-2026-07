@@ -38,22 +38,55 @@ RAFT_MODEL_PATH = MODELS_DIR / "raft-things.pth"
 class GenerationConfig:
     """视频生成模块默认参数."""
 
+    backend: str = "wan21"             # wan21 | minimax_h3
     duration: int = 4                  # 视频时长 (秒)
     resolution: tuple[int, int] = (832, 480)
-    fps: int = 16                      # 输出帧率
+    fps: int = 16                      # 输出帧率 (H3 使用 24)
     seed: int = -1                     # -1 表示随机
     negative_prompt: str = (
         "blurry, low quality, distorted, watermark, text, deformed, "
         "disfigured, bad anatomy, lowres"
     )
     guidance_scale: float = 7.5
-    num_inference_steps: int = 30
+    num_inference_steps: int = 30  # Wan2.1 默认; H3 在 BACKEND_WORKFLOWS 中覆盖为 15
+
+
+# 各后端的工作流文件名与节点 ID 映射
+BACKEND_WORKFLOWS = {
+    "wan21": {
+        "t2v": "wan21_i2v.json",
+        "node_prompt_pos": "6",
+        "node_prompt_neg": "7",
+        "node_load_image": "15",
+        "node_ksampler": "17",
+        "node_model": "16",       # WanImageToVideo 节点
+        "node_video_out": "20",
+        "fps": 16,
+        # Wan2.1 要求 num_frames = 4k+1
+        "frame_align": lambda n: ((n - 1) // 4) * 4 + 1,
+    },
+    "minimax_h3": {
+        "t2v": "minimax_h3_t2v.json",
+        "default_steps": 15,
+        "node_prompt_pos": "104",    # MiniMaxH3ImageToVideo: prompt 字段
+        "node_prompt_neg": "14",     # CLIPTextEncode: text 字段 (负向)
+        "node_load_image": "15",
+        "node_ksampler": "17",
+        "node_model": "104",         # MiniMaxH3ImageToVideo 节点
+        "node_video_out": "92",      # SaveImage 节点
+        "node_sigma_shift": "19",    # MiniMaxH3SigmaShift 节点
+        "fps": 24,
+        # H3 要求 num_frames = 17k+5, 向上取整 (与 ComfyUI align_frame_count 一致)
+        "frame_align": lambda n: ((n + 11) // 17) * 17 + 5 if n >= 5 else 5,
+    },
+}
 
 
 @dataclass
 class EditConfig:
     """帧级编辑模块默认参数."""
 
+    backend: str = "sdxl"              # sdxl | minimax_h3
     controlnet_type: str = "canny"     # canny | depth
     denoising_strength: float = 0.75
     controlnet_strength: float = 0.8
